@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Duet">
+<title>Duet: listen together</title>
+<style>
+:root{--bg:#f2f2f7;--card:#fff;--text:#000;--sub:#6c6c70;--tint:#e8285f;--fill:#7878801f;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#000;--card:#1c1c1e;--text:#fff;--sub:#98989f;--tint:#ff4a7d;--fill:#7878803d}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0 auto;max-width:480px;background:var(--bg);color:var(--text);font:17px/1.4 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;padding:calc(16px + env(safe-area-inset-top)) 16px calc(32px + env(safe-area-inset-bottom))}
+h1{font-size:34px;margin:8px 0 16px;letter-spacing:-.5px}h2{font-size:22px;margin:24px 0 8px}
+input,button{font:inherit;border:0;border-radius:12px;padding:13px 14px;color:var(--text);background:var(--fill)}
+input{width:100%;min-width:0}
+button{font-weight:600;cursor:pointer}button:active{transform:scale(.96);opacity:.7}
+.main{background:var(--tint);color:#fff;width:100%}
+.row{display:flex;gap:8px;margin:8px 0;align-items:center}.row button{white-space:nowrap}
+.card{background:var(--card);border-radius:18px;padding:14px}
+#art{aspect-ratio:16/9;border-radius:18px;overflow:hidden;background:#222;box-shadow:0 18px 40px -16px var(--tint)}
+#art iframe{width:100%;height:100%;border:0}
+#title{font-weight:700;font-size:20px;margin:16px 0 0}.sub{color:var(--sub);font-size:15px}
+.controls{justify-content:center;gap:24px;margin:12px 0}
+.controls button{background:none;font-size:30px;width:64px}
+#queue div{display:flex;justify-content:space-between;gap:8px;padding:10px 0;border-bottom:1px solid var(--fill);cursor:pointer}
+#queue .on{color:var(--tint);font-weight:700}
+#chat{height:160px;overflow-y:auto;overflow-wrap:anywhere}
+.react button{flex:1;font-size:24px;padding:8px}
+.float{position:fixed;bottom:40px;font-size:40px;pointer-events:none;animation:up 2s ease-out forwards}
+@keyframes up{to{transform:translateY(-60vh);opacity:0}}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<section id="home">
+  <h1>Listen together</h1>
+  <p class="sub">Start a room, send the code to your friends, and play the same song at the same time.</p>
+  <input id="name" placeholder="Your name" maxlength="20">
+  <div class="row"><button class="main" id="create">Create room</button></div>
+  <div class="row"><input id="code" placeholder="Room code" maxlength="6" autocapitalize="characters"><button id="join">Join room</button></div>
+  <p id="status" class="sub" role="status"></p>
+</section>
+
+<section id="room" hidden>
+  <div class="row"><div style="flex:1"><b id="roomCode"></b><div class="sub" id="people"></div></div><button id="share">Invite</button></div>
+  <div id="art"><div id="yt"></div></div>
+  <p id="title">Add a song to start</p>
+  <button class="main" id="unblock" hidden>Tap to hear the music</button>
+  <div class="row controls">
+    <button id="prev" aria-label="Previous">⏮</button><button id="play" aria-label="Play or pause">▶️</button><button id="next" aria-label="Next">⏭</button>
+  </div>
+  <div class="row"><input id="link" placeholder="Paste a YouTube link"><button id="add">Add</button></div>
+  <h2>Up next</h2><div class="card" id="queue"></div>
+  <h2>Chat</h2><div class="card" id="chat"></div>
+  <div class="row"><input id="msg" placeholder="Message" maxlength="200"><button id="send">Send</button></div>
+  <div class="row react"><button>❤️</button><button>🔥</button><button>😭</button><button>😂</button></div>
+</section>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+let peer,host,isHost=false,conns=[],player,ready=false,loaded='',me='';
+let S={queue:[],i:0,playing:false,pos:0,people:1}, got=Date.now();
+
+window.onYouTubeIframeAPIReady=()=>{
+  player=new YT.Player('yt',{playerVars:{playsinline:1,rel:0},events:{
+    onReady:()=>{ready=true;sync()},
+    onStateChange:e=>{
+      if(!isHost)return;
+      if(e.data===0)act({t:'next'});
+      if(e.data===1||e.data===2){S.playing=e.data===1;push()}
+    }
+  }});
+};
+const tag=document.createElement('script');tag.src='https://www.youtube.com/iframe_api';document.body.append(tag);
+
+const videoId=s=>(s.match(/(?:youtu\.be\/|v=|shorts\/|live\/|embed\/)([\w-]{11})/)||[])[1];
+const current=()=>S.queue[S.i];
+const target=()=>S.pos+(S.playing?(Date.now()-got)/1000:0);
+
+function enter(code){
+  $('home').hidden=true;$('room').hidden=false;
+  $('roomCode').textContent='Room '+code;
+  history.replaceState(null,'','?room='+code);
+  render();
+}
+function start(asHost){
+  me=$('name').value.trim()||'Friend';
+  const code=asHost?Array.from({length:6},()=>'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.random()*32|0]).join(''):$('code').value.trim().toUpperCase();
+  if(code.length!==6){$('status').textContent='Enter the 6-character room code.';return}
+  if(!window.Peer){$('status').textContent='Could not load. Check your internet and reload.';return}
+  $('status').textContent='Connecting…';
+  $('create').disabled=$('join').disabled=true;
+  isHost=asHost;
+  if(peer)peer.destroy();
+  peer=asHost?new Peer('duet-'+code):new Peer();
+  peer.on('error',e=>{
+    $('create').disabled=$('join').disabled=false;
+    const m=e.type==='peer-unavailable'?'Room not found. Check the code and that the host has the app open.':'Connection problem. Try again.';
+    $('status').textContent=m; if(!$('room').hidden)alert(m);
+  });
+  peer.on('open',()=>{
+    if(asHost){enter(code);return}
+    host=peer.connect('duet-'+code,{reliable:true});
+    host.on('open',()=>enter(code));
+    host.on('data',receive);
+    host.on('close',()=>alert('The host left the room.'));
+  });
+  if(asHost)peer.on('connection',c=>{
+    c.on('open',()=>{conns.push(c);S.people=conns.length+1;push()});
+    c.on('data',act);
+    c.on('close',()=>{conns=conns.filter(x=>x!==c);S.people=conns.length+1;push()});
+  });
+}
+
+// Guests ask; the host decides and tells everyone
+function send(d){isHost?act(d):host&&host.open&&host.send(d)}
+function act(d){
+  if(d.t==='chat'||d.t==='react'){conns.forEach(c=>c.send(d));receive(d);return}
+  const now=ready&&loaded?player.getCurrentTime():0;
+  if(d.t==='add'){S.queue.push(d.song);if(S.queue.length===1){S.playing=true;S.pos=0;got=Date.now()}}
+  if(d.t==='toggle'&&current()){S.playing=!S.playing;S.pos=now;got=Date.now()}
+  let j=d.t==='next'?S.i+1:d.t==='prev'?S.i-1:d.t==='pick'?d.i:null;
+  if(j!==null&&S.queue[j]){S.i=j;S.playing=true;S.pos=0;got=Date.now();loaded=''}
+  else if(d.t==='next')S.playing=false;
+  sync();push();
+}
+function push(){
+  if(!isHost)return;
+  if(ready&&loaded&&current()&&loaded===current().uid){S.pos=player.getCurrentTime();got=Date.now()}
+  conns.forEach(c=>c.send({t:'state',S}));
+  render();
+}
+function receive(d){
+  if(d.t==='state'){S=d.S;got=Date.now();render();sync()}
+  if(d.t==='chat'){const p=document.createElement('div');p.textContent=d.from+': '+d.text;$('chat').append(p);$('chat').scrollTop=1e6}
+  if(d.t==='react'){const s=document.createElement('span');s.className='float';s.textContent=d.e;s.style.left=10+Math.random()*75+'%';document.body.append(s);setTimeout(()=>s.remove(),2000)}
+}
+function sync(){
+  const song=current();
+  if(!ready||!song)return;
+  if(loaded!==song.uid){
+    loaded=song.uid;
+    player[S.playing?'loadVideoById':'cueVideoById'](song.id,target());
+    return;
+  }
+  const state=player.getPlayerState();
+  if(Math.abs(player.getCurrentTime()-target())>1.5&&state===1)player.seekTo(target(),true);
+  if(S.playing&&state!==1&&state!==3)player.playVideo();
+  if(!S.playing&&state===1)player.pauseVideo();
+}
+function render(){
+  $('people').textContent=S.people+' listening';
+  $('title').textContent=current()?current().title:'Add a song to start';
+  $('play').textContent=S.playing?'⏸️':'▶️';
+  $('queue').replaceChildren(...S.queue.map((s,i)=>{
+    const d=document.createElement('div');d.textContent=s.title;
+    if(i===S.i)d.className='on';
+    d.onclick=()=>send({t:'pick',i});return d;
+  }));
+  if(!S.queue.length)$('queue').textContent='No songs yet. Paste a link above.';
+}
+setInterval(()=>{
+  if(isHost)push();
+  $('unblock').hidden=!(ready&&loaded&&S.playing&&![1,3].includes(player.getPlayerState()));
+},2000);
+
+$('create').onclick=()=>start(true);
+$('join').onclick=()=>start(false);
+$('code').value=(new URLSearchParams(location.search).get('room')||'').toUpperCase();
+$('unblock').onclick=()=>{player.seekTo(target(),true);player.playVideo()};
+$('play').onclick=()=>send({t:'toggle'});
+$('next').onclick=()=>send({t:'next'});
+$('prev').onclick=()=>send({t:'prev'});
+$('add').onclick=async()=>{
+  const id=videoId($('link').value);
+  if(!id){alert('Paste a full YouTube video link.');return}
+  $('link').value='';
+  let title='YouTube song '+id;
+  try{const r=await fetch('https://noembed.com/embed?url=https://youtu.be/'+id);title=(await r.json()).title||title}catch(e){}
+  send({t:'add',song:{id,title,uid:Date.now()+id}});
+};
+$('send').onclick=()=>{const text=$('msg').value.trim();if(text){send({t:'chat',from:me,text});$('msg').value=''}};
+$('msg').onkeydown=e=>{if(e.key==='Enter')$('send').click()};
+document.querySelectorAll('.react button').forEach(b=>b.onclick=()=>send({t:'react',e:b.textContent}));
+$('share').onclick=async()=>{
+  const url=location.href;
+  try{
+    if(navigator.share)await navigator.share({title:'Listen with me',text:$('roomCode').textContent,url});
+    else{await navigator.clipboard.writeText(url);alert('Invite link copied.')}
+  }catch(e){}
+};
+</script>
+</body>
+</html>
